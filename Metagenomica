@@ -3432,3 +3432,287 @@ message("C7 Y C8 COMPLETADAS")
 subprocess.run(["df", "-h", str(P), "/System/Volumes/Data"], check=True)
 PY
 ZSH
+
+# 36. Integrar los resultados funcionales de C1–C8.
+## Verificar las 24 tablas finales.
+## Unir familias génicas, abundancia y cobertura de rutas.
+## Generar abundancias relativas.
+## Reagrupar UniRef50 a KO y EC.
+## Conservar intactos los resultados individuales.
+
+conda activate humannpip
+
+caffeinate -i zsh <<'ZSH'
+set -euo pipefail
+
+# 36.1. Definir rutas.
+## Cada ejecución tendrá una carpeta nueva.
+## No se sobrescribirán integraciones anteriores.
+
+PROYECTO="/Volumes/Respaldo/secuencias/Christopher"
+RUN_ID="$(date +%Y%m%d_%H%M%S)"
+OUT_DIR="$PROYECTO/humann_merged/C1_C8_${RUN_ID}"
+
+mkdir -p "$OUT_DIR"
+
+# Guardar la consola de esta integración.
+
+exec > >(tee "$OUT_DIR/integracion.console.log") 2>&1
+
+export OUT_DIR PROYECTO
+
+# 36.2. Comprobar las herramientas y mapas funcionales.
+
+for PROGRAMA in \
+    humann_join_tables \
+    humann_renorm_table \
+    humann_regroup_table; do
+    command -v "$PROGRAMA"
+done
+
+MAP_DIR="/Users/bio2/miniconda/envs/humannpip/share/humann_databases/utility_mapping"
+
+for MAPA in \
+    "$MAP_DIR/map_ko_uniref50.txt.gz" \
+    "$MAP_DIR/map_level4ec_uniref50.txt.gz"; do
+    [[ -s "$MAPA" ]] || {
+        echo "ERROR: falta el mapa funcional: $MAPA"
+        exit 1
+    }
+done
+
+# 36.3. Verificar las tablas finales.
+## Comprobar dos columnas, identificadores únicos
+## y valores numéricos finitos y no negativos.
+## Las coberturas deben estar entre cero y uno.
+## Registrar SHA256 de las 24 tablas.
+## Crear enlaces únicamente a las tablas finales seleccionadas.
+
+python - <<'PY'
+from pathlib import Path
+import hashlib
+import math
+import os
+
+p = Path(os.environ["PROYECTO"])
+out = Path(os.environ["OUT_DIR"])
+selected = out / "entradas_verificadas"
+selected.mkdir()
+
+report = ["Muestra\tTipo\tFilas\tBytes\tSHA256\tArchivo"]
+
+for number in range(1, 9):
+    sample = f"C{number}"
+
+    for kind in ("genefamilies", "pathabundance", "pathcoverage"):
+        path = p / "humann_results" / sample / f"{sample}_{kind}.tsv"
+
+        if not path.is_file() or path.stat().st_size == 0:
+            raise SystemExit(f"ERROR: archivo ausente o vacío: {path}")
+
+        seen = set()
+        count = 0
+        checksum = hashlib.sha256()
+
+        with path.open("rb") as source:
+            for line_number, raw in enumerate(source, 1):
+                checksum.update(raw)
+                line = raw.decode("utf-8").rstrip("\r\n")
+
+                if not line or line.startswith("#"):
+                    continue
+
+                fields = line.split("\t")
+                if len(fields) != 2:
+                    raise SystemExit(
+                        f"ERROR: se esperaban dos columnas: {path}:{line_number}"
+                    )
+
+                identifier, text = fields
+                if not identifier or identifier in seen:
+                    raise SystemExit(
+                        f"ERROR: identificador vacío o repetido: {path}:{line_number}"
+                    )
+                seen.add(identifier)
+
+                try:
+                    value = float(text)
+                except ValueError:
+                    raise SystemExit(
+                        f"ERROR: valor no numérico: {path}:{line_number}"
+                    )
+
+                if not math.isfinite(value) or value < 0:
+                    raise SystemExit(
+                        f"ERROR: valor inválido: {path}:{line_number}"
+                    )
+
+                if kind == "pathcoverage" and value > 1:
+                    raise SystemExit(
+                        f"ERROR: cobertura mayor a uno: {path}:{line_number}"
+                    )
+                count += 1
+
+        if count == 0:
+            raise SystemExit(f"ERROR: tabla sin datos: {path}")
+
+        (selected / path.name).symlink_to(path)
+        report.append(
+            f"{sample}\t{kind}\t{count}\t{path.stat().st_size}\t"
+            f"{checksum.hexdigest()}\t{path}"
+        )
+        print(f"OK: {path.name}; {count:,} filas")
+
+(out / "verificacion_24_tablas.tsv").write_text(
+    "\n".join(report) + "\n"
+)
+
+print("\nLas 24 tablas finales pasaron la verificación.")
+PY
+
+# 36.4. Unir las tablas.
+## Buscar solo en entradas_verificadas.
+## No utilizar --search-subdirectories:
+## excluir así los resultados provisionales de otras carpetas.
+
+for TIPO in genefamilies pathabundance pathcoverage; do
+    echo "Uniendo: $TIPO"
+
+    humann_join_tables \
+        --input "$OUT_DIR/entradas_verificadas" \
+        --file_name "$TIPO" \
+        --output "$OUT_DIR/humann_${TIPO}_C1_C8.tsv"
+done
+
+# 36.5. Generar abundancias relativas.
+## Conservar las tablas originales en sus unidades de HUMAnN.
+## --units relab genera proporciones, no porcentajes.
+## Mantener las contribuciones estratificadas por organismo.
+## No renormalizar pathcoverage.
+
+for TIPO in genefamilies pathabundance; do
+    humann_renorm_table \
+        --input "$OUT_DIR/humann_${TIPO}_C1_C8.tsv" \
+        --output "$OUT_DIR/humann_${TIPO}_C1_C8_relab.tsv" \
+        --units relab
+done
+
+# 36.6. Reagrupar las familias UniRef50.
+## Utilizar las abundancias originales para la agrupación.
+## Una familia puede asociarse a más de una categoría funcional.
+## Las categorías sin correspondencia se identificarán
+## según la salida de humann_regroup_table.
+
+humann_regroup_table \
+    --input "$OUT_DIR/humann_genefamilies_C1_C8.tsv" \
+    --groups uniref50_ko \
+    --output "$OUT_DIR/humann_KO_C1_C8.tsv"
+
+humann_regroup_table \
+    --input "$OUT_DIR/humann_genefamilies_C1_C8.tsv" \
+    --groups uniref50_level4ec \
+    --output "$OUT_DIR/humann_EC_C1_C8.tsv"
+
+# Normalizar después de reagrupar.
+
+for TIPO in KO EC; do
+    humann_renorm_table \
+        --input "$OUT_DIR/humann_${TIPO}_C1_C8.tsv" \
+        --output "$OUT_DIR/humann_${TIPO}_C1_C8_relab.tsv" \
+        --units relab
+done
+
+# 36.7. Verificar las matrices generadas.
+## Cada matriz debe contener una columna de identificadores
+## y ocho columnas de muestras.
+## Registrar tamaño, número de filas y SHA256.
+
+python - <<'PY'
+from pathlib import Path
+import hashlib
+import math
+import os
+import re
+
+out = Path(os.environ["OUT_DIR"])
+
+names = [
+    "genefamilies", "pathabundance", "pathcoverage",
+    "genefamilies_relab", "pathabundance_relab",
+    "KO", "EC", "KO_relab", "EC_relab"
+]
+
+report = ["Archivo\tFilas\tBytes\tSHA256"]
+
+for name in names:
+    relative = name.endswith("_relab")
+    kind = name.removesuffix("_relab")
+    suffix = "_relab" if relative else ""
+    path = out / f"humann_{kind}_C1_C8{suffix}.tsv"
+
+    if not path.is_file() or path.stat().st_size == 0:
+        raise SystemExit(f"ERROR: falta la matriz: {path}")
+
+    checksum = hashlib.sha256()
+    header = None
+    rows = 0
+
+    with path.open("rb") as source:
+        for raw in source:
+            checksum.update(raw)
+            line = raw.decode().rstrip("\r\n")
+            if not line:
+                continue
+
+            fields = line.split("\t")
+
+            if header is None:
+                if len(fields) != 9:
+                    raise SystemExit(
+                        f"ERROR: se esperaban ocho muestras en {path}"
+                    )
+
+                samples = []
+                for column in fields[1:]:
+                    match = re.match(r"^(C[1-8])(?:_|$)", column)
+                    if not match:
+                        raise SystemExit(
+                            f"ERROR: nombre de columna inesperado: {column}"
+                        )
+                    samples.append(match.group(1))
+
+                if len(set(samples)) != 8:
+                    raise SystemExit(f"ERROR: muestras repetidas o ausentes: {path}")
+                header = fields
+                continue
+
+            if len(fields) != 9:
+                raise SystemExit(f"ERROR: fila con columnas inconsistentes: {path}")
+
+            for text in fields[1:]:
+                value = float(text)
+                if not math.isfinite(value) or value < 0:
+                    raise SystemExit(f"ERROR: valor inválido en {path}")
+                if kind == "pathcoverage" and value > 1:
+                    raise SystemExit(f"ERROR: cobertura inválida en {path}")
+            rows += 1
+
+    if rows == 0:
+        raise SystemExit(f"ERROR: matriz sin datos: {path}")
+
+    report.append(
+        f"{path.name}\t{rows}\t{path.stat().st_size}\t{checksum.hexdigest()}"
+    )
+    print(f"OK: {path.name}; {rows:,} filas; ocho muestras")
+
+(out / "verificacion_matrices.tsv").write_text(
+    "\n".join(report) + "\n"
+)
+
+print("\nINTEGRACIÓN DE C1–C8 COMPLETADA")
+print(f"Resultados: {out}")
+PY
+
+df -h "$PROYECTO" /System/Volumes/Data
+ZSH
+
